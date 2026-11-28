@@ -1,0 +1,361 @@
+name: Build ProgOS ISO
+
+# スマホのブラウザ/アプリから「Run workflow」を押すだけでISOを作ります。
+# 完成したISOは、実行結果ページの Artifacts からダウンロードできます(7日間)。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache
+          df -h /
+
+      - name: Write build script
+        run: |
+          cat > build-progos-iso.sh <<'SCRIPT_EOF'
+          #!/usr/bin/env bash
+          # =============================================================================
+          #  ProgOS ISO ビルダー — Python / C 向け プログラミング特化 Live OS
+          # =============================================================================
+          #  使い方   sudo bash build-progos-iso.sh
+          #  出力     ./progos-amd64.iso   (BIOS/UEFI 両対応のハイブリッドISO)
+          #
+          #  ベース   Debian 13 "trixie" / Linux 6.12 LTS / amd64
+          #  対象CPU  Intel Core i 第1世代(Nehalem) 〜 第14世代(Raptor Lake Refresh)
+          #  同梱     C: gcc gdb make cmake valgrind / Python 3: pip venv ipython pytest
+          #           Xfce + Geany + Thonny + 日本語環境 (PROGOS_GUI=0 でCLIのみ)
+          #
+          #  必要環境 x86_64 の Debian 12/13、または Docker が使える Linux
+          #           (Ubuntu 等では Docker の debian:trixie 内で自動ビルドします)
+          #           空き容量 12GB 以上 / インターネット接続 / 所要 20〜60 分
+          #
+          #  調整用の環境変数 (例: sudo PROGOS_GUI=0 bash build-progos-iso.sh)
+          #    PROGOS_NAME=ProgOS   PROGOS_GUI=1   PROGOS_LOCALE=ja_JP.UTF-8
+          #    PROGOS_KEYMAP=jp     PROGOS_TZ=Asia/Tokyo   PROGOS_KEEP_WORK=0
+          #    PROGOS_DRYRUN=1      設定ファイルだけ ./progos-config-preview/ に出力
+          #
+          #  起動しない時
+          #    1) BIOS で Secure Boot をオフにする
+          #    2) BIOS の Intel RST / VMD を AHCI に変える (内蔵SSDが見えない時)
+          #    3) 起動メニューで e を押し、linux 行の末尾に nomodeset を追加
+          # =============================================================================
+          set -euo pipefail
+
+          # ------------------------------- 設定 ----------------------------------------
+          PROGOS_NAME="${PROGOS_NAME:-ProgOS}"
+          PROGOS_GUI="${PROGOS_GUI:-1}"
+          PROGOS_KEYMAP="${PROGOS_KEYMAP:-jp}"
+          PROGOS_TZ="${PROGOS_TZ:-Asia/Tokyo}"
+          PROGOS_KEEP_WORK="${PROGOS_KEEP_WORK:-0}"
+          if [ "$PROGOS_GUI" = "1" ]; then
+            PROGOS_LOCALE="${PROGOS_LOCALE:-ja_JP.UTF-8}"
+          else
+            PROGOS_LOCALE="${PROGOS_LOCALE:-en_US.UTF-8}"   # 文字コンソールは日本語を表示できないため
+          fi
+
+          SUITE="trixie"
+          WORK="/var/tmp/progos-build"
+          SELF="$(readlink -f "$0")"
+          OUT_DIR="${PROGOS_OUT:-$(dirname "$SELF")}"
+          ISO_FILE="${PROGOS_NAME,,}-amd64.iso"
+          ISO_VOLUME="$(printf '%s' "$PROGOS_NAME" | tr '[:lower:]' '[:upper:]' | cut -c1-32)"
+
+          log()  { printf '\n\033[1;36m>> %s\033[0m\n' "$*"; }
+          warn() { printf '\033[1;33mWARN: %s\033[0m\n' "$*" >&2; }
+          die()  { printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
+
+          case "$PROGOS_NAME" in
+            ""|*[!A-Za-z0-9_-]*) die "PROGOS_NAME には英数字・ハイフン・アンダースコアだけ使えます" ;;
+          esac
+          case "$PROGOS_GUI" in 0|1) ;; *) die "PROGOS_GUI は 0 か 1 にしてください" ;; esac
+
+          # ------------------------- パッケージ一覧 (live-build) ------------------------
+          write_package_lists() {
+            mkdir -p config/package-lists
+
+            cat > config/package-lists/progos-dev.list.chroot <<'EOF'
+          # C
+          build-essential
+          gdb
+          valgrind
+          strace
+          ltrace
+          cmake
+          ninja-build
+          pkgconf
+          manpages-dev
+          # Python
+          python3
+          python3-dev
+          python3-pip
+          python3-venv
+          python3-pytest
+          ipython3
+          python3-doc
+          # tools
+          git
+          vim
+          nano
+          tmux
+          htop
+          tree
+          ripgrep
+          file
+          less
+          zip
+          unzip
+          curl
+          wget
+          ca-certificates
+          openssh-client
+          man-db
+          bash-completion
+          sudo
+          # system and hardware support (Core i 1st-14th gen)
+          locales
+          console-setup
+          keyboard-configuration
+          tzdata
+          network-manager
+          firmware-linux
+          intel-microcode
+          EOF
+
+            if [ "$PROGOS_GUI" = "1" ]; then
+              cat > config/package-lists/progos-gui.list.chroot <<'EOF'
+          # Xfce desktop
+          xorg
+          xfce4
+          xfce4-terminal
+          lightdm
+          lightdm-gtk-greeter
+          network-manager-gnome
+          fonts-noto-cjk
+          geany
+          EOF
+            fi
+          }
+
+          # ------------------------- フック (サンプル/任意パッケージ) -------------------
+          write_hooks() {
+            mkdir -p config/hooks/live
+
+            # 0100: サンプルプロジェクトと MOTD (失敗したらビルドを止める)
+            cat > config/hooks/live/0100-progos-setup.hook.chroot <<'HOOK'
+          #!/bin/sh
+          set -e
+
+          mkdir -p /etc/skel/projects/hello-c /etc/skel/projects/hello-py
+
+          cat > /etc/skel/projects/hello-c/hello.c <<'EOF_C'
+          #include <stdio.h>
+
+          int main(void)
+          {
+              printf("Hello from C on @OS_NAME@!\n");
+              return 0;
+          }
+          EOF_C
+
+          printf 'CC     ?= gcc\nCFLAGS ?= -Wall -Wextra -O2 -g\n\nhello: hello.c\n\t$(CC) $(CFLAGS) -o $@ $<\n\nclean:\n\trm -f hello\n' \
+              > /etc/skel/projects/hello-c/Makefile
+
+          cat > /etc/skel/projects/hello-py/hello.py <<'EOF_PY'
+          def main() -> None:
+              print("Hello from Python on @OS_NAME@!")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF_PY
+
+          cat > /etc/motd <<'EOF_MOTD'
+
+            @OS_NAME@ - Python / C programming live system (Debian 13 based)
+
+              C        gcc, gdb, make, cmake, valgrind
+              Python   python3, pip, venv, ipython3, pytest
+              Samples  ~/projects   (cd ~/projects/hello-c && make && ./hello)
+
+              Login: user / live   (sudo needs no password)
+              More packages: sudo apt update && sudo apt install <name>
+
+          EOF_MOTD
+          HOOK
+
+            # 0900: あると便利だが、無くてもビルドを止めたくないパッケージ
+            local optional="firmware-sof-signed python3-numpy cppcheck clang-format"
+            if [ "$PROGOS_GUI" = "1" ]; then
+              optional="$optional thonny firefox-esr fcitx5 fcitx5-mozc fcitx5-frontend-gtk3 im-config"
+            fi
+
+            cat > config/hooks/live/0900-progos-optional.hook.chroot <<'HOOK'
+          #!/bin/sh
+          export DEBIAN_FRONTEND=noninteractive
+
+          for p in @OPTIONAL_PKGS@; do
+              if apt-get install -y --no-install-recommends "$p"; then
+                  echo "[progos] installed: $p"
+              else
+                  echo "[progos] WARNING: skipped: $p"
+              fi
+          done
+
+          # 日本語入力 (Mozc) が入った場合だけ、新規ユーザーの既定にする
+          if command -v fcitx5 >/dev/null 2>&1; then
+              printf '# im-config(8) generated\nrun_im fcitx5\n' > /etc/skel/.xinputrc
+          fi
+
+          exit 0
+          HOOK
+
+            sed -i "s|@OS_NAME@|${PROGOS_NAME}|g" config/hooks/live/0100-progos-setup.hook.chroot
+            sed -i "s|@OPTIONAL_PKGS@|${optional}|" config/hooks/live/0900-progos-optional.hook.chroot
+            chmod +x config/hooks/live/*.hook.chroot
+          }
+
+          # --------------------------- ビルド環境の確認 --------------------------------
+          ensure_environment() {
+            [ "$(uname -m)" = "x86_64" ] || die "x86_64 のPCが必要です (現在: $(uname -m))"
+
+            if [ "$(id -u)" -ne 0 ]; then
+              log "root 権限が必要なため sudo で再実行します"
+              exec sudo -E bash "$SELF"
+            fi
+
+            local host_ok=0 major
+            if [ -r /etc/os-release ]; then
+              # shellcheck disable=SC1091
+              . /etc/os-release
+              if [ "${ID:-}" = "debian" ]; then
+                major="${VERSION_ID:-99}"
+                major="${major%%.*}"
+                if [ "$major" -ge 12 ] 2>/dev/null; then host_ok=1; fi
+              fi
+            fi
+
+            if [ "$host_ok" -ne 1 ]; then
+              if [ -z "${PROGOS_IN_CONTAINER:-}" ] && command -v docker >/dev/null 2>&1; then
+                log "Debian 12/13 ではないため、Docker (debian:trixie) の中でビルドします"
+                exec docker run --rm --privileged \
+                  -e PROGOS_IN_CONTAINER=1 -e PROGOS_OUT=/out \
+                  -e PROGOS_NAME -e PROGOS_GUI -e PROGOS_LOCALE -e PROGOS_KEYMAP \
+                  -e PROGOS_TZ -e PROGOS_KEEP_WORK -e SUDO_UID -e SUDO_GID \
+                  -v "$OUT_DIR:/out" -v "$SELF:/build.sh:ro" \
+                  debian:trixie bash /build.sh
+              fi
+              die "Debian 12/13 か Docker が必要です (Ubuntu 等でも Docker があれば自動で使います)"
+            fi
+
+            local avail_kb
+            avail_kb="$(df -Pk /var/tmp | awk 'NR==2 {print $4}')"
+            [ "${avail_kb:-0}" -ge 12000000 ] || die "/var/tmp の空き容量が足りません (12GB 以上必要)"
+          }
+
+          install_tools() {
+            log "ビルドに必要なツールをインストール"
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y \
+              live-build debootstrap debian-archive-keyring \
+              xorriso squashfs-tools mtools dosfstools cpio gnupg wget ca-certificates \
+              grub-common grub-pc-bin grub-efi-amd64-bin \
+              syslinux syslinux-common syslinux-utils isolinux
+          }
+
+          # ------------------------------ ビルド本体 -----------------------------------
+          build_iso() {
+            if grep -q " $WORK/" /proc/mounts 2>/dev/null; then
+              die "前回のビルドのマウントが残っています。再起動してからやり直してください"
+            fi
+            rm -rf "$WORK"
+            mkdir -p "$WORK"
+            cd "$WORK"
+
+            log "live-build を設定 ($SUITE / amd64 / BIOS+UEFI)"
+            local common=(
+              --distribution "$SUITE"
+              --architectures amd64
+              --linux-flavours amd64
+              --archive-areas "main contrib non-free non-free-firmware"
+              --binary-images iso-hybrid
+              --debian-installer none
+              --memtest none
+              --image-name "${PROGOS_NAME,,}"
+              --iso-application "$PROGOS_NAME"
+              --iso-publisher "$PROGOS_NAME"
+              --iso-volume "$ISO_VOLUME"
+              --bootappend-live "boot=live components locales=${PROGOS_LOCALE} keyboard-layouts=${PROGOS_KEYMAP} timezone=${PROGOS_TZ}"
+            )
+            if ! lb config "${common[@]}" --bootloaders "syslinux,grub-efi"; then
+              warn "--bootloaders が使えないため、既定のブートローダー設定で続行します"
+              lb config "${common[@]}"
+            fi
+
+            write_package_lists
+            write_hooks
+
+            local logfile="$OUT_DIR/${PROGOS_NAME,,}-build.log"
+            log "ビルド開始 (20〜60分かかります)  ログ: $logfile"
+            if ! lb build 2>&1 | tee "$logfile"; then
+              die "ビルドに失敗しました。ログを確認してください: $logfile"
+            fi
+
+            local iso
+            iso="$(find "$WORK" -maxdepth 1 -name '*.iso' | head -n1)"
+            [ -n "$iso" ] || die "ISO が見つかりません。ログを確認してください: $logfile"
+
+            cp -f "$iso" "$OUT_DIR/$ISO_FILE"
+            (cd "$OUT_DIR" && sha256sum "$ISO_FILE" > "$ISO_FILE.sha256")
+            chown "${SUDO_UID:-0}:${SUDO_GID:-0}" \
+              "$OUT_DIR/$ISO_FILE" "$OUT_DIR/$ISO_FILE.sha256" "$logfile" 2>/dev/null || true
+
+            cd /
+            if [ "$PROGOS_KEEP_WORK" != "1" ] && ! grep -q " $WORK/" /proc/mounts 2>/dev/null; then
+              rm -rf "$WORK"
+            fi
+
+            log "完成: $OUT_DIR/$ISO_FILE ($(du -h "$OUT_DIR/$ISO_FILE" | cut -f1))"
+            cat <<EOF
+
+            USBへ書き込み (Linux)  sudo dd if=$ISO_FILE of=/dev/sdX bs=4M status=progress conv=fsync
+            Windows / Mac          Rufus (「DDイメージ」モード) または balenaEtcher
+            仮想マシンで試す       qemu-system-x86_64 -enable-kvm -m 4096 -cdrom $ISO_FILE
+            ログイン               ユーザー: user  パスワード: live
+
+          EOF
+          }
+
+          # --------------------------------- 実行 --------------------------------------
+          if [ "${PROGOS_DRYRUN:-0}" = "1" ]; then
+            mkdir -p ./progos-config-preview
+            cd ./progos-config-preview
+            write_package_lists
+            write_hooks
+            log "設定ファイルを $PWD/config に出力しました (ビルドはしていません)"
+            exit 0
+          fi
+
+          ensure_environment
+          install_tools
+          build_iso
+          SCRIPT_EOF
+
+      - name: Build ISO (runs inside debian:trixie via Docker)
+        run: sudo bash build-progos-iso.sh
+
+      - name: Upload ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: progos-iso
+          path: |
+            progos-amd64.iso
+            progos-amd64.iso.sha256
+            progos-build.log
+          compression-level: 0
+          retention-days: 7
